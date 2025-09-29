@@ -3,14 +3,16 @@ import dotenv from "dotenv";
 import cookieParser from "cookie-parser";
 import dbConnect from "./config/database/dbConfig.js";
 
+
 const app = express();
 dotenv.config();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
-dbConnect();
 
+
+dbConnect();
 app.use((req, res) => {
   res.status(404).send("404 Not Found");
 });
