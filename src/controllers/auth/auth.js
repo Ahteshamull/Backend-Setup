@@ -4,6 +4,8 @@ import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
 import SendOtp from "../../helper/sendOtp.js";
 import otp from "otp-generator-simple";
+import otpGenerator from "otp-generator-simple";
+
 
 export const signup = async (req, res) => {
   let { name, email, password, role } = req.body;
@@ -58,6 +60,7 @@ export const signup = async (req, res) => {
     return res.status(404).send({ error });
   }
 };
+
 export const login = async (req, res) => {
   let { email, password } = req.body;
   const existingUser = await userModel.findOne({ email });
@@ -121,6 +124,94 @@ export const login = async (req, res) => {
   }
 };
 
+export const logout = async (req, res) => {
+  res.clearCookie("token");
+  return res.status(200).json({
+    success: true,
+    message: "Logged out successfully",
+  });
+};
+
+export const forgotPassword = async (req, res) => {
+  const { email } = req.body;
+  try {
+    const user = await userModel.findOne({ email });
+    if (!user) {
+      return res.status(400).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+    const resetPasswordToken = crypto.randomBytes(20).toString("hex");
+    user.resetPasswordToken = resetPasswordToken;
+    user.resetPasswordExpiresAt = Date.now() + 1 * 60 * 60 * 1000;
+    await user.save();
+    await sendPasswordResetEmail(
+      user.email,
+      `${process.env.CLIENT_URL}/reset-password/${resetPasswordToken}`
+    );
+    return res.status(200).json({
+      success: true,
+      message: "Password reset link sent successfully",
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Internal server error",
+    });
+  }
+};
+
+export const resetPassword = async (req, res) => {
+  const { resetPasswordToken } = req.params;
+  const { password } = req.body;
+  try {
+    const user = await userModel.findOne({
+      resetPasswordToken,
+      resetPasswordExpiresAt: {
+        $gt: Date.now(),
+      },
+    });
+    if (!user) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid or expired reset password token",
+      });
+    }
+    const hashPass = await bcrypt.hash(password, 10);
+    user.password = hashPass;
+    user.resetPasswordToken = undefined;
+    user.resetPasswordExpiresAt = undefined;
+    await user.save();
+    await resetSuccessEmail(user.email);
+    return res.status(200).json({
+      success: true,
+      message: "Password reset successfully",
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Internal server error",
+    });
+  }
+};
+
+export const checkAuth = async (req, res) => {
+  try {
+    const user = await userModel.findById(req.userId).select("-password");
+    if (!user) {
+      return res
+        .status(401)
+        .json({ success: false, message: "Unauthorized: User not found" });
+    }
+    return res.status(200).json({ success: true, user });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Internal server error",
+    });
+  }
+};
 
 export const OtpVerify = async (req, res) => {
   const { email, otp } = req.body;
