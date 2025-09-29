@@ -10,10 +10,12 @@ app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
 dbConnect();
-app.get("/", (req, res) => {
-  res.send("API is running...");
+
+app.use((req, res) => {
+  res.status(404).send("404 Not Found");
 });
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, "0.0.0.0", () =>
   console.log(`Server running on port ${PORT}`)
 );
+//Base URL: http://localhost:3000/api/v1
