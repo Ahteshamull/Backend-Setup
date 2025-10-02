@@ -64,70 +64,87 @@ export const signup = async (req, res) => {
 };
 
 export const login = async (req, res) => {
-  let { email, password } = req.body;
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    return res
+      .status(400)
+      .json({ error: true, message: "Email and password are required" });
+  }
+
   const existingUser = await userModel.findOne({ email });
-  if (existingUser) {
-    bcrypt.compare(password, existingUser.password, function (err, result) {
-      if (result) {
-        if (existingUser.role === "user") {
-          let loginUserInfo = {
-            id: existingUser._id,
-            name: existingUser.name,
-            email: existingUser.email,
-            role: existingUser.role,
-          };
-
-          const token = jwt.sign({ loginUserInfo }, process.env.PRV_TOKEN, {
-            expiresIn: "24h",
-          });
-          res.cookie("token", token, {
-            // httpOnly: true,
-            secure: false,
-          });
-          return res.status(200).send({
-            success: true,
-            message: "User Login Successfully",
-            data: loginUserInfo,
-            token,
-          });
-        } else if (existingUser.role === "admin") {
-          let loginUserInfo = {
-            id: existingUser._id,
-            name: existingUser.name,
-            email: existingUser.email,
-            role: existingUser.role,
-          };
-
-          const token = jwt.sign({ loginUserInfo }, process.env.PRV_TOKEN, {
-            expiresIn: "24h",
-          });
-          res.cookie("token", token, {
-            // httpOnly: true,
-            secure: false,
-          });
-          return res.status(200).send({
-            success: "Admin Login Successfully",
-            data: loginUserInfo,
-            token,
-          });
-        }
-      } else {
-        return res
-          .status(404)
-          .send({ error: true, message: "Invalid Email or Password" });
-      }
-    });
-  } else {
-    return res.status(404).send({
+  if (!existingUser) {
+    return res.status(404).json({
       error: true,
-      success: false,
-      message: "You Have Don't Any Account",
+      message: "You don't have an account",
     });
   }
+
+  const isPasswordValid = await bcrypt.compare(
+    password,
+    existingUser.password
+  );
+
+  if (!isPasswordValid) {
+    return res
+      .status(401)
+      .json({ error: true, message: "Invalid email or password" });
+  }
+
+  // Generate access and refresh tokens
+  const { accessToken, refreshToken } = await generateAccessAndRefreshToken(
+    existingUser
+  );
+
+  const loginUserInfo = {
+    id: existingUser._id,
+    name: existingUser.name,
+    email: existingUser.email,
+    role: existingUser.role,
+  };
+
+  const cookieOptions = {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "strict",
+  };
+
+  return res
+    .status(200)
+    .cookie("accessToken", accessToken, cookieOptions)
+    .cookie("refreshToken", refreshToken, cookieOptions)
+    .json({
+      success: true,
+      message: `${existingUser.role === "admin" ? "Admin" : "User"} login successfully`,
+      data: loginUserInfo,
+      accessToken,
+      refreshToken,
+    });
 };
 
 export const logout = async (req, res) => {
+  // Clear all cookies
   res.clearCookie("token");
+  res.clearCookie("accessToken");
+  res.clearCookie("refreshToken");
+
+  // Optional: Clear refresh token from database
+  const refreshToken = req.cookies.refreshToken || req.body.refreshToken;
+  if (refreshToken) {
+    try {
+      const decoded = jwt.verify(
+        refreshToken,
+        process.env.REFRESH_TOKEN_SECRET || process.env.PRV_TOKEN
+      );
+      await userModel.findByIdAndUpdate(decoded._id, {
+        $unset: { refreshToken: 1 },
+      });
+    } catch (error) {
+      // Token might be invalid, but still logout
+      console.log("Error clearing refresh token:", error.message);
+    }
+  }
+
   return res.status(200).json({
     success: true,
     message: "Logged out successfully",
@@ -199,7 +216,11 @@ export const verifyResetOTP = async (req, res) => {
   // Check each active reset to find matching OTP
   let validRecord = null;
   for (const record of activeResets) {
-    const isValid = await otpService.verifyOTP(otp, record.email, record.hashedOTP);
+    const isValid = await otpService.verifyOTP(
+      otp,
+      record.email,
+      record.hashedOTP
+    );
     if (isValid) {
       validRecord = record;
       break;
@@ -313,8 +334,6 @@ export const resetPassword = async (req, res) => {
   });
 };
 
-
-
 export const OtpVerify = async (req, res) => {
   const { email, otp } = req.body;
   const existingUser = await userModel.findOne({ email });
@@ -384,6 +403,90 @@ export const ResendOtp = async (req, res) => {
     });
   }
 };
+
+// Helper function to generate tokens
+const generateAccessAndRefreshToken = async (user) => {
+  const accessToken = jwt.sign(
+    {
+      _id: user._id,
+      email: user.email,
+      role: user.role,
+    },
+    process.env.ACCESS_TOKEN_SECRET || process.env.PRV_TOKEN,
+    { expiresIn: "15m" }
+  );
+
+  const refreshToken = jwt.sign(
+    {
+      _id: user._id,
+      role: user.role,
+    },
+    process.env.REFRESH_TOKEN_SECRET || process.env.PRV_TOKEN,
+    { expiresIn: "7d" }
+  );
+
+  // Save refresh token to user
+  user.refreshToken = refreshToken;
+  await user.save({ validateBeforeSave: false });
+
+  return { accessToken, refreshToken };
+};
+
+export const refreshAccessToken = async (req, res) => {
+  const incomingRefreshToken =
+    req.cookies.refreshToken || req.body.refreshToken;
+
+  if (!incomingRefreshToken) {
+    return res
+      .status(401)
+      .json({ error: true, message: "Unauthorized request" });
+  }
+
+  try {
+    const decodedToken = jwt.verify(
+      incomingRefreshToken,
+      process.env.REFRESH_TOKEN_SECRET || process.env.PRV_TOKEN
+    );
+
+    const user = await userModel.findById(decodedToken?._id);
+
+    if (!user) {
+      return res
+        .status(401)
+        .json({ error: true, message: "Invalid refresh token" });
+    }
+
+    if (incomingRefreshToken !== user?.refreshToken) {
+      return res
+        .status(401)
+        .json({ error: true, message: "Refresh token is expired or used" });
+    }
+
+    const options = {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "strict",
+    };
+
+    const { accessToken, refreshToken: newRefreshToken } =
+      await generateAccessAndRefreshToken(user);
+
+    return res
+      .status(200)
+      .cookie("accessToken", accessToken, options)
+      .cookie("refreshToken", newRefreshToken, options)
+      .json({
+        success: true,
+        message: "Access token refreshed",
+        data: { accessToken, refreshToken: newRefreshToken },
+      });
+  } catch (error) {
+    return res
+      .status(401)
+      .json({ error: true, message: error?.message || "Invalid refresh token" });
+  }
+};
+ 
 
 export const testEmailConfig = async (req, res) => {
   try {

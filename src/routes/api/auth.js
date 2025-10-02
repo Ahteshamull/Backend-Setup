@@ -1,10 +1,10 @@
 import express from "express";
 import {
-
   forgotPassword,
   login,
   logout,
   OtpVerify,
+  refreshAccessToken,
   ResendOtp,
   resetPassword,
   signup,
@@ -20,6 +20,7 @@ router.post("/logout", logout);
 router.post("/forgot-password", forgotPassword);
 router.post("/verify-reset-otp", verifyResetOTP);
 router.post("/reset-password", resetPassword);
+router.post("/refresh-token", refreshAccessToken);
 router.post("/otp-verify", OtpVerify);
 router.post("/resend-otp", ResendOtp);
 router.get("/test-email", testEmailConfig);
