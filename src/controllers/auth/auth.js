@@ -5,7 +5,9 @@ import bcrypt from "bcrypt";
 import SendOtp from "../../helper/sendOtp.js";
 import otp from "otp-generator-simple";
 import otpGenerator from "otp-generator-simple";
-
+import PasswordReset from "../../models/auth/passwordResetModal/passwordResetModal.js";
+import otpService from "../../helper/otpService.js";
+import userModal from "../../models/auth/userModal.js";
 
 export const signup = async (req, res) => {
   let { name, email, password, role } = req.body;
@@ -50,7 +52,7 @@ export const signup = async (req, res) => {
             { new: true }
           );
         }, 120000);
-        SendOtp(email, verifyCode);
+
         return res
           .status(201)
           .send({ success: true, message: "Signup Successfully", data: user });
@@ -60,8 +62,6 @@ export const signup = async (req, res) => {
     return res.status(404).send({ error });
   }
 };
-
-
 
 export const login = async (req, res) => {
   let { email, password } = req.body;
@@ -134,289 +134,186 @@ export const logout = async (req, res) => {
   });
 };
 
-
-// Forgot Password - Send OTP
-const forgotPassword = async (req, res) => {
+export const forgotPassword = async (req, res) => {
   const { email } = req.body;
 
   if (!email) {
-    throw new apiError(400, "Email is required");
+    return res.status(400).json({ error: true, message: "Email is required" });
   }
 
-  // Find user in both collections
-  let user = await User.findOne({ email });
-
+  const user = await userModel.findOne({ email });
   if (!user) {
-    user = await Provider.findOne({ email });
+    return res.status(404).json({ error: true, message: "User not found" });
   }
 
-  if (!user) {
-    throw new apiError(404, "User with this email does not exist");
-  }
-
+  // Clean expired OTPs
   await PasswordReset.cleanExpiredOTPs();
 
-  // Check for existing active OTP
-  const existingOTP = await PasswordReset.findActiveOTP(email);
-
-  if (existingOTP) {
-    const rateLimit = otpService.validateAttemptRate(
-      existingOTP.attempts,
-      existingOTP.lastAttempt,
-      5, // Max 5 attempts
-      15 // 15 minutes lockout
-    );
-
-    if (!rateLimit.allowed) {
-      throw new apiError(429, rateLimit.message);
-    }
-  }
-
-  // Generate new OTP
+  // Generate OTP
   const otpData = otpService.generateOTPData(email);
 
-  // Delete any existing OTP for this email and create new one
+  // Delete existing OTP
   await PasswordReset.deleteMany({ email });
 
-  const passwordReset = new PasswordReset({
+  const resetRecord = new PasswordReset({
     email,
     hashedOTP: otpData.hashedOTP,
     otpCreatedAt: otpData.otpCreatedAt,
     otpExpiresAt: otpData.otpExpiresAt,
-    attempts: 0,
-    isUsed: false,
   });
+  await resetRecord.save();
 
-  await passwordReset.save();
-
-  // Send OTP email
   try {
-    await emailService.sendOTPEmail(email, otpData.otp, user.fullname);
-
-    return res.status(200).json(
-      new apiResponse(
-        200,
-        {
-          email: email,
-          expiresIn: "10 minutes",
-          message: "OTP sent successfully",
-        },
-        "Password reset OTP sent to your email"
-      )
-    );
-  } catch (error) {
-    // Remove OTP data if email sending fails
+    await SendOtp.sendOTPEmail(email, otpData.otp, user.name || "");
+    return res.status(200).json({
+      success: true,
+      message: "OTP sent successfully",
+    });
+  } catch (err) {
     await PasswordReset.deleteMany({ email });
-
-    console.error("Failed to send OTP email:", error);
-
-    // For testing purposes, return the OTP in the response when email fails
-    // REMOVE THIS IN PRODUCTION!
-    if (process.env.NODE_ENV !== "production") {
-      return res.status(200).json(
-        new apiResponse(
-          200,
-          {
-            email: email,
-            expiresIn: "10 minutes",
-            message: "Email service failed, but OTP generated for testing",
-            testOTP: otpData.otp, // ONLY FOR TESTING!
-          },
-          "Password reset OTP generated (email service failed)"
-        )
-      );
-    }
-
-    throw new apiError(500, "Failed to send OTP email. Please try again.");
+    console.error("OTP send failed:", err);
+    return res.status(500).json({ error: true, message: "Failed to send OTP" });
   }
 };
 
-// Verify OTP
-const verifyResetOTP =  (req, res) => {
+// ----------------- Verify Reset OTP -----------------
+export const verifyResetOTP = async (req, res) => {
   const { otp } = req.body;
 
   if (!otp) {
-    throw new apiError(400, "OTP is required");
+    return res.status(400).json({ error: true, message: "OTP is required" });
   }
 
+  // Find all active OTP records
   const activeResets = await PasswordReset.find({
     otpExpiresAt: { $gt: new Date() },
     isUsed: false,
   });
 
-  let validReset = null;
-  let user = null;
+  if (activeResets.length === 0) {
+    return res
+      .status(400)
+      .json({ error: true, message: "No active OTP found" });
+  }
 
   // Check each active reset to find matching OTP
-  for (const reset of activeResets) {
-    const isValidOTP = otpService.verifyOTP(otp, reset.email, reset.hashedOTP);
-    if (isValidOTP) {
-      validReset = reset;
+  let validRecord = null;
+  for (const record of activeResets) {
+    const isValid = await otpService.verifyOTP(otp, record.email, record.hashedOTP);
+    if (isValid) {
+      validRecord = record;
       break;
     }
   }
 
-  if (!validReset) {
-    throw new apiError(400, "Invalid or expired OTP");
+  if (!validRecord) {
+    return res.status(400).json({ error: true, message: "Invalid OTP" });
   }
 
-  // Find user using the email from the valid reset
-  user = await User.findOne({ email: validReset.email });
-  if (!user) {
-    user = await Provider.findOne({ email: validReset.email });
-  }
-
-  if (!user) {
-    throw new apiError(404, "User not found");
-  }
-
-  // Determine user type for token generation
-  const userType = user.role === "provider" ? "provider" : "user";
-
-  // Check rate limiting on the found reset record
+  // Check rate limiting
   const rateLimit = otpService.validateAttemptRate(
-    validReset.attempts,
-    validReset.lastAttempt,
-    5, // Max 5 attempts
-    15 // 15 minutes lockout
+    validRecord.attempts,
+    validRecord.lastAttempt,
+    5,
+    15
   );
-
   if (!rateLimit.allowed) {
-    throw new apiError(429, rateLimit.message);
+    return res.status(429).json({ error: true, message: rateLimit.message });
   }
 
-  // Update attempt count
-  validReset.attempts += 1;
-  validReset.lastAttempt = new Date();
+  // Find user
+  const user = await userModel.findOne({ email: validRecord.email });
+  if (!user) {
+    return res.status(404).json({ error: true, message: "User not found" });
+  }
 
-  // Mark OTP as used and save
-  validReset.isUsed = true;
-  await validReset.save();
+  // Mark OTP as used
+  validRecord.isUsed = true;
+  validRecord.lastAttempt = new Date();
+  await validRecord.save();
 
   // Generate reset token
   const resetToken = jwt.sign(
-    {
-      userId: user._id,
-      email: user.email,
-      userType: userType,
-      purpose: "password-reset",
-    },
-    process.env.RESET_TOKEN_SECRET || process.env.ACCESS_TOKEN_SECRET,
-    { expiresIn: "15m" } // Reset token expires in 15 minutes
+    { userId: user._id, email: user.email, purpose: "password-reset" },
+    process.env.RESET_TOKEN_SECRET || "secret123",
+    { expiresIn: "15m" }
   );
 
-  return res.status(200).json(
-    new apiResponse(
-      200,
-      {
-        resetToken,
-        expiresIn: "15 minutes",
-        message: "OTP verified successfully",
-      },
-      "OTP verified. You can now reset your password."
-    )
-  );
+  return res.status(200).json({
+    success: true,
+    message: "OTP verified successfully",
+    data: { resetToken, expiresIn: "15m" },
+  });
 };
 
-// Reset Password with Token (via Bearer header)
-const resetPassword = asyncHandler(async (req, res) => {
+// ----------------- Reset Password -----------------
+export const resetPassword = async (req, res) => {
   const { newPassword, confirmPassword } = req.body;
-
-  // Extract reset token from Authorization header
   const authHeader = req.headers.authorization;
+
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    throw new apiError(401, "Reset token is required in Authorization header");
+    return res
+      .status(401)
+      .json({ error: true, message: "Reset token required" });
   }
 
-  const resetToken = authHeader.substring(7); // Remove "Bearer " prefix
-
-  if (!resetToken) {
-    throw new apiError(401, "Invalid or empty reset token");
-  }
-
-  if (!newPassword || !confirmPassword) {
-    throw new apiError(400, "New password and confirm password are required");
-  }
-
+  const resetToken = authHeader.split(" ")[1];
   if (newPassword !== confirmPassword) {
-    throw new apiError(400, "New password and confirm password do not match");
+    return res
+      .status(400)
+      .json({ error: true, message: "Passwords do not match" });
   }
 
   if (newPassword.length < 6) {
-    throw new apiError(400, "Password must be at least 6 characters long");
+    return res
+      .status(400)
+      .json({ error: true, message: "Password must be at least 6 characters" });
   }
 
-  // Verify reset token
   let decoded;
   try {
     decoded = jwt.verify(
       resetToken,
-      process.env.RESET_TOKEN_SECRET || process.env.ACCESS_TOKEN_SECRET
+      process.env.RESET_TOKEN_SECRET || "secret123"
     );
-  } catch (error) {
-    throw new apiError(401, "Invalid or expired reset token");
+  } catch (err) {
+    return res
+      .status(401)
+      .json({ error: true, message: "Invalid or expired token" });
   }
 
   if (decoded.purpose !== "password-reset") {
-    throw new apiError(401, "Invalid reset token");
+    return res
+      .status(401)
+      .json({ error: true, message: "Invalid token purpose" });
   }
 
-  // Find user based on userType from token
-  let user;
-  if (decoded.userType === "provider") {
-    user = await Provider.findById(decoded.userId);
-  } else {
-    user = await User.findById(decoded.userId);
-  }
-
+  const user = await userModel.findById(decoded.userId);
   if (!user) {
-    throw new apiError(404, "User not found");
+    return res.status(404).json({ error: true, message: "User not found" });
   }
 
-  if (user.email !== decoded.email) {
-    throw new apiError(401, "Invalid reset token");
-  }
-
-  // Update password
-  user.password = newPassword; // Will be hashed by pre-save middleware
-  user.refreshToken = undefined; // Invalidate all refresh tokens
+  user.password = await bcrypt.hash(newPassword, 10);
   await user.save();
 
-  // Send confirmation email
+  // Send password reset confirmation email
   try {
-    await emailService.sendPasswordResetConfirmation(user.email, user.fullname);
-  } catch (error) {
-    console.error("Failed to send confirmation email:", error);
-    // Don't throw error here as password was already reset successfully
-  }
-
-  return res
-    .status(200)
-    .json(
-      new apiResponse(
-        200,
-        { message: "Password reset successful" },
-        "Password has been reset successfully. Please login with your new password."
-      )
+    await SendOtp.sendPasswordResetConfirmation(
+      user.email,
+      user.name || user.fullname || "User"
     );
-});
-
-export const checkAuth = async (req, res) => {
-  try {
-    const user = await userModel.findById(req.userId).select("-password");
-    if (!user) {
-      return res
-        .status(401)
-        .json({ success: false, message: "Unauthorized: User not found" });
-    }
-    return res.status(200).json({ success: true, user });
-  } catch (error) {
-    return res.status(500).json({
-      success: false,
-      message: error.message || "Internal server error",
-    });
+  } catch (emailError) {
+    console.error("Failed to send confirmation email:", emailError);
+    // Don't fail the request if email fails - password is already changed
   }
+
+  return res.status(200).json({
+    success: true,
+    message: "Password reset successful. Please login with your new password.",
+  });
 };
+
+
 
 export const OtpVerify = async (req, res) => {
   const { email, otp } = req.body;
@@ -444,29 +341,80 @@ export const OtpVerify = async (req, res) => {
 
 export const ResendOtp = async (req, res) => {
   const { email } = req.body;
+
+  if (!email) {
+    return res.status(400).json({ error: true, message: "Email is required" });
+  }
+
   const existingUser = await userModel.findOne({ email });
+  if (!existingUser) {
+    return res.status(404).json({ error: true, message: "User not found" });
+  }
+
   const verifyCode = Math.floor(100000 + Math.random() * 900000).toString();
 
-  if (existingUser) {
-    let sendOtp = await userModel.findOneAndUpdate(
+  // Update OTP in database
+  await userModel.findOneAndUpdate(
+    { email },
+    { $set: { otp: verifyCode } },
+    { new: true }
+  );
+
+  // Clear OTP after 2 minutes
+  setTimeout(async () => {
+    await userModel.findOneAndUpdate(
       { email },
-      { $set: { otp: verifyCode } },
+      { $set: { otp: null } },
       { new: true }
     );
-    setTimeout(async () => {
-      let sendOtp = await userModel.findOneAndUpdate(
-        { email },
-        { $set: { otp: null } },
-        { new: true }
-      );
-      await existingUser.save();
-    }, 120000);
-    SendOtp(email, verifyCode);
-    return res.status(201).send({
+  }, 120000);
+
+  // Send OTP email
+  try {
+    await SendOtp.sendOTPEmail(email, verifyCode, existingUser.name || "User");
+    return res.status(200).json({
       success: true,
-      message: "Otp Resend Successfully",
+      message: "OTP resent successfully",
     });
-  } else {
-    return res.status(403).send({ success: false, message: "User Not found" });
+  } catch (error) {
+    console.error("Failed to resend OTP:", error);
+    return res.status(500).json({
+      error: true,
+      message: "Failed to send OTP. Please try again.",
+    });
+  }
+};
+
+export const testEmailConfig = async (req, res) => {
+  try {
+    // Check if env variables are loaded
+    const envCheck = {
+      OTP_EMAIL: process.env.OTP_EMAIL ? " Set" : " Not Set",
+      OTP_PASSWORD: process.env.OTP_PASSWORD ? " Set" : " Not Set",
+      EMAIL_SERVICE: process.env.EMAIL_SERVICE || "gmail (default)",
+      NODE_ENV: process.env.NODE_ENV || "development (default)",
+    };
+
+    console.log("Environment Variables Check:", envCheck);
+
+    const testResult = await SendOtp.testConnection();
+    return res.status(200).json({
+      success: testResult.success,
+      message: testResult.success
+        ? "Email configuration is working correctly"
+        : "Email configuration failed",
+      envCheck,
+      details: testResult,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Email configuration test failed",
+      error: error.message,
+      envCheck: {
+        OTP_EMAIL: process.env.OTP_EMAIL ? " Set" : " Not Set",
+        OTP_PASSWORD: process.env.OTP_PASSWORD ? " Set" : " Not Set",
+      },
+    });
   }
 };
