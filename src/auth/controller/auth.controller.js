@@ -1,16 +1,12 @@
-import EmailValidateCheck from "../../helper/emailValidate.js";
-import userModel from "../../models/auth/userModal.js";
+import EmailValidateCheck from "../../helper/helpers/emailValidate.js";
+import userModel from "../schema/auth.modal.js";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
-import SendOtp from "../../helper/sendOtp.js";
-import otp from "otp-generator-simple";
-import otpGenerator from "otp-generator-simple";
-import PasswordReset from "../../models/auth/passwordResetModal/passwordResetModal.js";
-import otpService from "../../helper/otpService.js";
-import userModal from "../../models/auth/userModal.js";
+import otpService from "../../helper/helpers/otpService.js";
+import PasswordReset from "../schema/passwordReset.modal.js";
 
 export const signup = async (req, res) => {
-  let { name, email, password, role } = req.body;
+  let { name, email, password, role } = req.body || {};
 
   if (!name || !email || !password) {
     return res.status(404).send({ error: true, message: "Field Is Required" });
@@ -19,6 +15,10 @@ export const signup = async (req, res) => {
   if (!EmailValidateCheck(email)) {
     return res.status(404).send({ error: true, message: "Invalid Email" });
   }
+
+  // Convert email to lowercase for consistency
+  email = email.toLowerCase();
+
   const existingUser = await userModel.findOne({ email });
 
   if (existingUser) {
@@ -33,29 +33,22 @@ export const signup = async (req, res) => {
       if (err) {
         console.log(err);
       } else {
+        // Get image file path if uploaded
+        const imagePath = req.file ? `/uploads/${req.file.filename}` : null;
+
         const user = new userModel({
           name,
           email,
           password: hash,
           role,
+          image: imagePath, // Add image path to user document
         });
         await user.save();
-        let sendOtp = await userModel.findOneAndUpdate(
-          { email },
-          { $set: { otp: verifyCode } },
-          { new: true }
-        );
-        setTimeout(async () => {
-          let sendOtp = await userModel.findOneAndUpdate(
-            { email },
-            { $set: { otp: null } },
-            { new: true }
-          );
-        }, 120000);
-
-        return res
-          .status(201)
-          .send({ success: true, message: "Signup Successfully", data: user });
+        return res.status(201).send({
+          success: true,
+          message: "User Created Successfully",
+          data: user,
+        });
       }
     });
   } catch (error) {
@@ -64,7 +57,7 @@ export const signup = async (req, res) => {
 };
 
 export const login = async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
 
   if (!email || !password) {
     return res
@@ -80,10 +73,7 @@ export const login = async (req, res) => {
     });
   }
 
-  const isPasswordValid = await bcrypt.compare(
-    password,
-    existingUser.password
-  );
+  const isPasswordValid = await bcrypt.compare(password, existingUser.password);
 
   if (!isPasswordValid) {
     return res
@@ -115,7 +105,9 @@ export const login = async (req, res) => {
     .cookie("refreshToken", refreshToken, cookieOptions)
     .json({
       success: true,
-      message: `${existingUser.role === "admin" ? "Admin" : "User"} login successfully`,
+      message: `${
+        existingUser.role === "admin" ? "Admin" : "User"
+      } login successfully`,
       data: loginUserInfo,
       accessToken,
       refreshToken,
@@ -184,7 +176,7 @@ export const forgotPassword = async (req, res) => {
     await SendOtp.sendOTPEmail(email, otpData.otp, user.name || "");
     return res.status(200).json({
       success: true,
-      message: "OTP sent successfully",
+      message: "Password reset OTP sent successfully",
     });
   } catch (err) {
     await PasswordReset.deleteMany({ email });
@@ -481,12 +473,12 @@ export const refreshAccessToken = async (req, res) => {
         data: { accessToken, refreshToken: newRefreshToken },
       });
   } catch (error) {
-    return res
-      .status(401)
-      .json({ error: true, message: error?.message || "Invalid refresh token" });
+    return res.status(401).json({
+      error: true,
+      message: error?.message || "Invalid refresh token",
+    });
   }
 };
- 
 
 export const testEmailConfig = async (req, res) => {
   try {
